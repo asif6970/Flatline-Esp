@@ -1,4 +1,5 @@
 const express = require("express");
+const crypto = require("crypto");
 const { Pool } = require("pg");
 
 const {
@@ -148,22 +149,40 @@ app.get("/status", wrap(async (req, res) => {
   res.send(message(esc(team), text + "</p>" + popup + "<p>"));
 }));
 
+// The SMS key is configured by an administrator, with the original environment
+// variable kept as the initial key. Never expose it on a public page.
+const getSmsKey = async () => {
+  const result = await db.query("SELECT value FROM app_settings WHERE name='sms_api_key'");
+  return result.rows[0]?.value || SMS_SECRET;
+};
+const sameSecret = (a, b) => {
+  const left = Buffer.from(String(a || ""));
+  const right = Buffer.from(String(b || ""));
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
+};
+
 // Your SMS forwarder app posts here
 app.post("/sms", wrap(async (req, res) => {
-  if ((req.query.key || req.get("x-key")) !== SMS_SECRET) return res.sendStatus(401);
+  if (!sameSecret(req.get("x-api-key") || req.get("x-key") || req.query.key, await getSmsKey()))
+    return res.status(401).json({ error: "Invalid API key" });
   const from = String(req.body.from || req.body.sender || "").toLowerCase();
   const text = String(req.body.message || req.body.text || req.body.body || "");
   const method = from === "bkash" ? "bkash" : from === "nagad" ? "nagad" : null;
   const trx = text.match(/(?:TrxID|TxnID)\s*:?\s*([A-Z0-9]{6,20})/i);
   const amount = text.match(/(?:Tk|Amount:?\s*Tk)\.?\s*([\d,]+(?:\.\d+)?)/i);
-  if (!method || !/received/i.test(text) || !trx || !amount) return res.json({ ignored: true });
+  if (!method || !/received/i.test(text) || !trx || !amount) {
+    // Keep only messages forwarded by an authenticated app for admin review.
+    await db.query("INSERT INTO ignored_sms(sender,message) VALUES($1,$2)",
+      [from.slice(0, 100), text.slice(0, 4000)]);
+    return res.json({ ignored: true });
+  }
   await db.query("INSERT INTO payments(trx,method,amount) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
     [trx[1].toUpperCase(), method, Number(amount[1].replace(/,/g, ""))]);
   await match();
   res.json({ ok: true });
 }));
 
-const token = require("crypto").createHmac("sha256", SMS_SECRET).update(ADMIN_PASSWORD).digest("hex");
+const token = crypto.createHmac("sha256", SMS_SECRET).update(ADMIN_PASSWORD).digest("hex");
 const cookie = (req, value, age) => `admin=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${age}` +
   (req.get("x-forwarded-proto") === "https" ? "; Secure" : "");
 const admin = (req, res, next) =>
@@ -182,17 +201,47 @@ app.post("/logout", (req, res) => res.set("Set-Cookie", cookie(req, "", 0)).redi
 app.get("/admin", admin, wrap(async (req, res) => {
   const { rows } = await db.query("SELECT * FROM teams ORDER BY id");
   const pays = (await db.query("SELECT * FROM payments")).rows;
+  const ignored = (await db.query("SELECT id,sender,message,created_at FROM ignored_sms ORDER BY id DESC LIMIT 100")).rows;
   const count = x => rows.filter(t => t.status === x).length;
   const unmatched = pays.filter(p => !rows.some(t => t.trx === p.trx && t.method === p.method));
   res.send(page(`<form method="post" action="/logout"><button>Log out</button></form>
+<h2>SMS API key</h2>
+<p>Set a strong private key here and paste the same key into your phone app. Changing it immediately disables the previous key. Never put it in the public registration form or share it with players.</p>
+<form method="post" action="/admin/sms-key">
+<label>New API key (at least 32 characters)<input type="password" name="key" minlength="32" maxlength="200" required autocomplete="new-password"></label>
+<label>Admin password<input type="password" name="password" required autocomplete="current-password"></label>
+<button>Save SMS API key</button></form>
+<p>Phone app: POST to <code>/sms</code> with the <code>x-api-key</code> header and a JSON body containing <code>sender</code> and the full SMS <code>message</code>. Use your website's HTTPS address.</p>
 <h2>Summary</h2><p>Confirmed: ${count("confirmed")}<br>Pending: ${count("pending")}<br>Rejected: ${count("rejected")}<br>
 Fees from confirmed teams: ৳${count("confirmed") * FEE}</p>
+<h2>Ignored SMS messages</h2>
+<p>Check the original payment in your bKash or Nagad account before manually confirming a team below. An SMS alone is not proof of payment. Showing the latest 100 ignored messages.</p>
+${ignored.length ? ignored.map(s => `<div class="pay"><b>${esc(s.sender || "Unknown sender")}</b> · ${esc(new Date(s.created_at).toISOString())}<br><span style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(s.message)}</span>
+<form method="post" action="/admin/ignored-sms/${s.id}/delete"><button>Delete message</button></form></div>`).join("") : "<p>No ignored messages.</p>"}
 <h2>Payments with no team</h2><p>${unmatched.map(p => `${p.method} ${esc(p.trx)}: ৳${p.amount}`).join("<br>") || "None"}</p>
 <h2>Teams (${rows.length})</h2><table>${rows.map(t => `<tr><td>
 <b>[${esc(t.tag)}] ${esc(t.team)}</b> (${t.status})<br>${esc(t.leader)}, ${esc(t.phone)}<br>${esc(t.email)}<br>${t.method}: ${esc(t.trx)}<br>Times: ${esc(t.times)}<br>
 ${t.players.filter(p => p.ign).map(p => `${esc(p.ign)}: ${esc(p.uid)}`).join("<br>")}
 <form method="post" action="/admin/${t.id}"><button name="status" value="confirmed">Confirm</button>
 <button name="status" value="rejected">Reject</button></form></td></tr>`).join("")}</table>`));
+}));
+
+app.post("/admin/sms-key", admin, wrap(async (req, res) => {
+  // A cross-site HTML form cannot include a correct admin password.
+  if (!sameSecret(req.body.password, ADMIN_PASSWORD))
+    return res.status(403).send(message("Not saved", "Incorrect admin password."));
+  const key = String(req.body.key || "");
+  if (!/^[A-Za-z0-9_-]{32,200}$/.test(key))
+    return res.status(400).send(message("Not saved", "Use 32 to 200 letters, numbers, underscores or hyphens."));
+  await db.query("INSERT INTO app_settings(name,value) VALUES('sms_api_key',$1) ON CONFLICT(name) DO UPDATE SET value=EXCLUDED.value", [key]);
+  res.redirect("/admin");
+}));
+
+app.post("/admin/ignored-sms/:id/delete", admin, wrap(async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id < 1) return res.sendStatus(400);
+  await db.query("DELETE FROM ignored_sms WHERE id=$1", [id]);
+  res.redirect("/admin");
 }));
 
 app.post("/admin/:id", admin, wrap(async (req, res) => {
@@ -207,6 +256,9 @@ app.use((err, req, res, next) => {
 });
 
 db.query(`
+CREATE TABLE IF NOT EXISTS app_settings(name TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ignored_sms(id SERIAL PRIMARY KEY, sender TEXT NOT NULL,
+  message TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
 CREATE TABLE IF NOT EXISTS teams(id SERIAL PRIMARY KEY, team TEXT, leader TEXT, phone TEXT,
   players JSONB, method TEXT, trx TEXT UNIQUE, status TEXT DEFAULT 'pending');
 CREATE TABLE IF NOT EXISTS payments(trx TEXT PRIMARY KEY, method TEXT, amount NUMERIC);
